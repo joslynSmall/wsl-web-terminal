@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocketServer } from 'ws';
 import { SessionHub, HubError } from './session-hub.js';
+import { createAuth } from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
@@ -26,6 +27,11 @@ export function reachableBridgeUrls(port, interfaces = os.networkInterfaces()) {
   return urls;
 }
 
+function hostOnly(hostHeader) {
+  const match = /^(\[[^\]]+\]|[^:]+)(?::\d+)?$/.exec(String(hostHeader || '').trim());
+  return match ? match[1].replace(/^\[|\]$/g, '').toLowerCase() : '';
+}
+
 /** Hosts we answer to: IP literals, localhost, this machine's name, plus ALLOWED_HOSTS (comma separated). Blocks DNS rebinding. */
 export function createHostCheck(extraHosts = process.env.ALLOWED_HOSTS || '') {
   const allowed = new Set(
@@ -35,10 +41,8 @@ export function createHostCheck(extraHosts = process.env.ALLOWED_HOSTS || '') {
   );
   return (hostHeader) => {
     if (!hostHeader) return false;
-    const match = /^(\[[^\]]+\]|[^:]+)(?::\d+)?$/.exec(hostHeader.trim());
-    if (!match) return false;
-    const host = match[1].replace(/^\[|\]$/g, '').toLowerCase();
-    return net.isIP(host) !== 0 || allowed.has(host);
+    const host = hostOnly(hostHeader);
+    return !!host && (net.isIP(host) !== 0 || allowed.has(host));
   };
 }
 
@@ -55,8 +59,18 @@ function isBridgeOrigin(origin) {
   return !origin || !/^https?:/i.test(origin);
 }
 
-export function createServer({ hub = new SessionHub({ log: (m) => console.log(m) }), allowedHosts, heartbeatMs = HEARTBEAT_MS } = {}) {
+export function createServer({
+  hub = new SessionHub({ log: (m) => console.log(m) }),
+  allowedHosts,
+  heartbeatMs = HEARTBEAT_MS,
+  auth = createAuth({ password: process.env.ACCESS_PASSWORD || '' })
+} = {}) {
   const hostAllowed = createHostCheck(allowedHosts);
+  const extraHosts = (allowedHosts ?? process.env.ALLOWED_HOSTS ?? '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h && h !== 'localhost' && h !== os.hostname().toLowerCase() && net.isIP(h) === 0);
+  const bridgeBlocked = new Set(extraHosts);
   const app = express();
   const server = http.createServer(app);
   const browserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
@@ -69,10 +83,14 @@ export function createServer({ hub = new SessionHub({ log: (m) => console.log(m)
     next();
   });
 
+  const publicApiPaths = new Set(['/auth/status', '/login', '/logout', '/health']);
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
     if (origin && !originMatchesHost(origin, req.headers.host)) {
       return res.status(403).json({ success: false, error: 'Cross-origin request refused' });
+    }
+    if (auth.enabled && !publicApiPaths.has(req.path) && !auth.isAuthenticated(req)) {
+      return res.status(401).json({ success: false, error: '请先登录' });
     }
     next();
   });
@@ -90,6 +108,24 @@ export function createServer({ hub = new SessionHub({ log: (m) => console.log(m)
       res.status(status).json({ success: false, error: err.message });
     }
   };
+
+  app.get('/api/health', handle(() => ({ ok: true, authRequired: auth.enabled })));
+  app.get('/api/auth/status', handle((req) => ({ authRequired: auth.enabled, authenticated: auth.isAuthenticated(req) })));
+
+  app.post('/api/login', (req, res) => {
+    const result = auth.attemptLogin(req, req.body?.password);
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    if (result.token) res.setHeader('Set-Cookie', auth.sessionCookie(result.token, req));
+    res.json({ success: true });
+  });
+
+  app.post('/api/logout', (req, res) => {
+    auth.logout(req);
+    res.setHeader('Set-Cookie', auth.clearCookie(req));
+    res.json({ success: true });
+  });
 
   app.get('/api/sessions', handle(() => hub.list()));
 
@@ -152,6 +188,7 @@ export function createServer({ hub = new SessionHub({ log: (m) => console.log(m)
 
     if (url.pathname === '/ws/terminal') {
       if (origin && !originMatchesHost(origin, request.headers.host)) return reject(403, 'Forbidden');
+      if (!auth.isAuthenticated(request)) return reject(401, 'Unauthorized');
       const sessionId = url.searchParams.get('session') || '';
       accept(browserWss, request, socket, head, (ws) => {
         const handle = hub.addViewer(sessionId, wrapSocket(ws));
@@ -161,6 +198,7 @@ export function createServer({ hub = new SessionHub({ log: (m) => console.log(m)
         ws.on('error', () => {});
       });
     } else if (url.pathname === '/ws/bridge') {
+      if (bridgeBlocked.has(hostOnly(request.headers.host))) return reject(403, 'Forbidden');
       if (!isBridgeOrigin(origin)) return reject(403, 'Forbidden');
       accept(bridgeWss, request, socket, head, (ws) => {
         const handle = hub.addBridge(wrapSocket(ws));
@@ -190,7 +228,7 @@ export function createServer({ hub = new SessionHub({ log: (m) => console.log(m)
 
   server.on('close', () => clearInterval(heartbeat));
 
-  return { app, server, hub };
+  return { app, server, hub, auth };
 }
 
 function wrapSocket(ws) {
@@ -207,12 +245,12 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve
 if (isMain) {
   const PORT = Number(process.env.PORT) || 7890;
   const HOST = process.env.HOST || '0.0.0.0';
-  const { server } = createServer();
+  const { server, auth } = createServer();
   server.listen(PORT, HOST, () => {
     console.log('=======================================================');
     console.log('WSL Web Terminal Server is running (Tabby mirror)');
     console.log(`URL: http://localhost:${PORT}   Bridge endpoint: ws://localhost:${PORT}/ws/bridge`);
-    console.log(`Listening on ${HOST}; there is no authentication.`);
+    console.log(`Listening on ${HOST}; ${auth.enabled ? 'password authentication is enabled.' : 'there is no authentication.'}`);
     const urls = reachableBridgeUrls(PORT);
     console.log(`同一侧的 Tabby 继续用 ws://localhost:${PORT}。`);
     if (urls.length) {

@@ -11,6 +11,9 @@ let reconnectDelay = 1000;
 let nextReconnectAt = 0;
 let lastPanAt = 0;
 let revealQueued = false;
+let authRequired = false;
+let appActive = false;
+let appStarted = false;
 
 const MIN_FONT_SIZE = 8;
 const MAX_FONT_SIZE = 26;
@@ -41,6 +44,14 @@ const btnFontInc = document.getElementById('btn-font-inc');
 const statusTargetEl = document.getElementById('status-target');
 const statusWindowEl = document.getElementById('status-window');
 const statusDimEl = document.getElementById('status-dim');
+
+const loginOverlayEl = document.getElementById('login-overlay');
+const loginFormEl = document.getElementById('login-form');
+const loginPasswordEl = document.getElementById('login-password');
+const loginErrorEl = document.getElementById('login-error');
+const loginSubmitEl = document.getElementById('login-submit');
+const btnLogout = document.getElementById('btn-logout');
+const btnDrawerLogout = document.getElementById('btn-drawer-logout');
 
 const accBarEl = document.getElementById('terminal-accessory-bar');
 const btnCtrl = document.getElementById('acc-btn-ctrl');
@@ -98,6 +109,138 @@ function suppressTerminalReplies(t) {
   if (parser.registerDcsHandler) {
     parser.registerDcsHandler({ intermediates: '$', final: 'q' }, swallow); // DECRQSS
   }
+}
+
+function setAuthActionsVisible(visible) {
+  [btnLogout, btnDrawerLogout].forEach((btn) => {
+    if (btn && btn.classList) btn.classList.toggle('hidden', !visible);
+  });
+}
+
+function showLogin(message) {
+  if (loginOverlayEl && loginOverlayEl.classList) loginOverlayEl.classList.remove('hidden');
+  if (loginErrorEl) {
+    if (message) {
+      loginErrorEl.textContent = message;
+      loginErrorEl.classList.remove('hidden');
+    } else {
+      loginErrorEl.textContent = '';
+      loginErrorEl.classList.add('hidden');
+    }
+  }
+  if (loginPasswordEl && typeof loginPasswordEl.focus === 'function') loginPasswordEl.focus();
+}
+
+function hideLogin() {
+  if (loginOverlayEl && loginOverlayEl.classList) loginOverlayEl.classList.add('hidden');
+  if (loginErrorEl) {
+    loginErrorEl.textContent = '';
+    loginErrorEl.classList.add('hidden');
+  }
+}
+
+function clearSessionView() {
+  disconnectSocket();
+  sessionList = [];
+  sessionListSig = '';
+  activeId = null;
+  lastFocusedId = null;
+  bridgeCount = 0;
+  if (term) term.reset();
+  if (tabsListEl) tabsListEl.innerHTML = '';
+  if (emptyStateEl && emptyStateEl.classList) emptyStateEl.classList.add('hidden');
+  if (connectionBadgeEl) {
+    connectionBadgeEl.className = 'badge badge-disconnected';
+    connectionBadgeEl.textContent = '● 未连接';
+  }
+}
+
+function requireLogin(message) {
+  if (!appActive && loginOverlayEl && !loginOverlayEl.classList.contains('hidden')) return;
+  authRequired = true;
+  appActive = false;
+  clearSessionView();
+  setAuthActionsVisible(false);
+  showLogin(message);
+}
+
+async function submitLogin(event) {
+  if (event && event.preventDefault) event.preventDefault();
+  if (!loginPasswordEl) return;
+  const password = loginPasswordEl.value || '';
+  if (!password) {
+    showLogin('请输入访问密码');
+    return;
+  }
+  if (loginSubmitEl) loginSubmitEl.disabled = true;
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || data.success !== true) {
+      showLogin((data && data.error) || '登录失败');
+      if (typeof loginPasswordEl.select === 'function') loginPasswordEl.select();
+      return;
+    }
+    loginPasswordEl.value = '';
+    authRequired = true;
+    enterApp();
+  } catch (err) {
+    showLogin('无法连接服务：' + err.message);
+  } finally {
+    if (loginSubmitEl) loginSubmitEl.disabled = false;
+  }
+}
+
+async function logout() {
+  try {
+    await fetch('/api/logout', { method: 'POST' });
+  } catch {}
+  authRequired = true;
+  appActive = false;
+  clearSessionView();
+  setAuthActionsVisible(false);
+  showLogin();
+  if (loginPasswordEl && typeof loginPasswordEl.focus === 'function') loginPasswordEl.focus();
+}
+
+function enterApp() {
+  hideLogin();
+  setAuthActionsVisible(authRequired);
+  appActive = true;
+  if (!appStarted) {
+    appStarted = true;
+    initTerminal();
+    initAccessoryBar();
+    initMobileMenu();
+    setInterval(fetchSessions, 1000);
+  }
+  sessionListSig = '';
+  nextReconnectAt = 0;
+  fetchSessions();
+}
+
+async function initAuth() {
+  try {
+    const res = await fetch('/api/auth/status');
+    const data = await res.json().catch(() => null);
+    if (data && typeof data.authRequired === 'boolean') {
+      authRequired = data.authRequired;
+      if (authRequired && data.authenticated !== true) {
+        setAuthActionsVisible(false);
+        showLogin();
+        return;
+      }
+      enterApp();
+      return;
+    }
+  } catch (err) {
+    console.error('Failed to check auth status:', err);
+  }
+  enterApp();
 }
 
 function initTerminal() {
@@ -491,8 +634,13 @@ function disconnectSocket() {
 }
 
 async function fetchSessions() {
+  if (!appActive) return;
   try {
     const res = await fetch('/api/sessions');
+    if (res.status === 401) {
+      requireLogin('登录已过期，请重新输入密码');
+      return;
+    }
     const data = await res.json();
     if (!data.success || !Array.isArray(data.sessions)) return;
 
@@ -922,6 +1070,10 @@ async function postJson(url, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body || {})
   });
+  if (res.status === 401) {
+    requireLogin('登录已过期，请重新输入密码');
+    return { success: false, error: '请先登录' };
+  }
   return res.json();
 }
 
@@ -965,6 +1117,10 @@ async function closeSession(session) {
 
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' });
+    if (res.status === 401) {
+      requireLogin('登录已过期，请重新输入密码');
+      return;
+    }
     const data = await res.json();
     if (data.success) {
       if (activeId === session.id) {
@@ -1253,8 +1409,11 @@ function initMobileMenu() {
   });
 }
 
-initTerminal();
-initAccessoryBar();
-initMobileMenu();
-fetchSessions();
-setInterval(fetchSessions, 1000);
+if (loginFormEl && loginFormEl.addEventListener) loginFormEl.addEventListener('submit', submitLogin);
+for (const btn of [btnLogout, btnDrawerLogout]) {
+  if (btn && btn.addEventListener) btn.addEventListener('click', () => {
+    closeMobileDrawer();
+    logout();
+  });
+}
+initAuth();

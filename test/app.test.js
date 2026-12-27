@@ -22,7 +22,13 @@ function element() {
     set innerHTML(value) { this.children = []; this._html = value; },
     get innerHTML() { return this._html || ''; },
     children: [],
+    value: '',
+    disabled: false,
+    focused: false,
+    selected: false,
     listeners: new Map(),
+    focus() { this.focused = true; },
+    select() { this.selected = true; },
     classList: {
       add: name => classes.add(name),
       remove: name => classes.delete(name),
@@ -39,7 +45,7 @@ function element() {
   };
 }
 
-async function createApp({ sessions = [first], bridges = 1, mobile, focusedId = null, showOrigin = false } = {}) {
+async function createApp({ sessions = [first], bridges = 1, mobile, focusedId = null, showOrigin = false, authRequired = false, authenticated = true } = {}) {
   const elements = new Map();
   const sockets = [];
   const errors = [];
@@ -141,6 +147,9 @@ async function createApp({ sessions = [first], bridges = 1, mobile, focusedId = 
     console: { error: (...args) => errors.push(args) },
     fetch: async (url, options) => {
       requests.push([url, options?.method || 'GET']);
+      if (url === '/api/auth/status') {
+        return { ok: true, status: 200, json: async () => ({ success: true, authRequired, authenticated }) };
+      }
       return listResponse();
     },
     confirm: () => confirmAnswer,
@@ -159,7 +168,7 @@ async function createApp({ sessions = [first], bridges = 1, mobile, focusedId = 
   });
 
   vm.runInContext(source, context);
-  await context.fetchSessions();
+  await new Promise((resolve) => setImmediate(resolve));
 
   const badge = elements.get('connection-badge');
   return {
@@ -1034,4 +1043,61 @@ test('MIRROR-B19 a remembered directory that is gone is dropped from the list', 
   const stored = JSON.parse(app.context.localStorage.getItem('wsl_term_recent_dirs'));
   assert.deepEqual(stored.Windows, ['C:\\Users\\joslyn\\code']);
   assert.equal(app.elements.get('new-term-recent-list').children.length, 1);
+});
+
+test('when access requires a password the page shows the login form instead of connecting', async () => {
+  const app = await createApp({ authRequired: true, authenticated: false });
+  assert.equal(app.sockets.length, 0);
+  assert.equal(app.elements.get('login-overlay').classList.contains('hidden'), false);
+  assert.equal(app.elements.get('btn-logout').classList.contains('hidden'), true);
+  assert.equal(app.elements.get('login-password').focused, true);
+
+  app.context.fetch = async (url, options) => {
+    if (url === '/api/login') {
+      const body = JSON.parse(options.body);
+      if (body.password !== 'open-sesame') {
+        return { ok: false, status: 401, json: async () => ({ success: false, error: '密码错误' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    }
+    return app.listResponse();
+  };
+
+  app.elements.get('login-password').value = 'wrong';
+  await app.elements.get('login-form').listeners.get('submit')({ preventDefault() {} });
+  assert.equal(app.elements.get('login-error').textContent, '密码错误');
+  assert.equal(app.elements.get('login-error').classList.contains('hidden'), false);
+  assert.equal(app.sockets.length, 0);
+
+  app.elements.get('login-password').value = 'open-sesame';
+  await app.elements.get('login-form').listeners.get('submit')({ preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.elements.get('login-overlay').classList.contains('hidden'), true);
+  assert.equal(app.elements.get('btn-logout').classList.contains('hidden'), false);
+  assert.equal(app.elements.get('btn-drawer-logout').classList.contains('hidden'), false);
+  assert.equal(app.sockets.length, 1);
+});
+
+test('logging out clears the terminal view and returns to the login form', async () => {
+  const app = await createApp({ authRequired: true, authenticated: true });
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.elements.get('btn-logout').classList.contains('hidden'), false);
+  app.context.fetch = async (url) => {
+    if (url === '/api/logout') return { ok: true, status: 200, json: async () => ({ success: true }) };
+    return app.listResponse();
+  };
+  await app.context.logout();
+  assert.equal(app.sockets[0].readyState, 3);
+  assert.equal(app.elements.get('login-overlay').classList.contains('hidden'), false);
+  assert.equal(app.elements.get('btn-logout').classList.contains('hidden'), true);
+  assert.equal(app.elements.get('tabs-list').children.length, 0);
+});
+
+test('an expired session discovered by polling shows the login form and stops reconnecting', async () => {
+  const app = await createApp({ authRequired: true, authenticated: true });
+  app.context.fetch = async () => ({ ok: false, status: 401, json: async () => ({ success: false, error: '请先登录' }) });
+  await app.context.fetchSessions();
+  assert.equal(app.elements.get('login-overlay').classList.contains('hidden'), false);
+  assert.equal(app.elements.get('login-error').textContent, '登录已过期，请重新输入密码');
+  assert.equal(app.sockets[0].readyState, 3);
 });

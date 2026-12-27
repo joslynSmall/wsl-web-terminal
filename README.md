@@ -230,7 +230,32 @@ Start-Process -WindowStyle Hidden -FilePath node -ArgumentList 'src/server.js'
    - 顶部虚拟按键栏提供 Esc/Tab/Ctrl（点一下进入黏滞状态，再按字母发出 Ctrl 组合）/回车/Ctrl+C/方向键等；点 ⌨️ 唤起手机输入法。
    - 菜单 ☰ 里有字号、全屏、刷新等。
 
-> **安全提醒**：服务没有认证，局域网里能访问到端口的人就能操作你的终端，见下面的“安全”一节。不要把端口直接暴露到公网。
+> **安全提醒**：默认没有认证，局域网里能访问到端口的人就能操作你的终端。给局域网外使用时必须设置 `ACCESS_PASSWORD` 并放在带 TLS 的反向代理后面，见下面的「从局域网外访问（公网）」和「安全」小节；不要把服务端口直接暴露到公网。
+
+### 从局域网外访问（公网）
+
+默认监听所有网卡但没有密码，**不要直接暴露到公网**。让局域网外访问需要同时完成三件事：
+
+1. **设置访问密码（必须）**：启动服务时设置 `ACCESS_PASSWORD`。设置后网页先显示登录框；`/api/*` 和 `/ws/terminal` 都要求登录后的 HttpOnly Cookie；登录失败按客户端限流，退出登录后旧 Cookie 立即失效，服务重启后所有人都需要重新登录。密码只放在环境变量里，不要写进仓库。
+2. **在公网入口终止 TLS**：用带有效证书的 Nginx/Caddy 等反向代理把 HTTPS 请求转到服务端口；保留 `Host` 头（与浏览器 `Origin` 一致），转发 WebSocket 升级头，并关闭响应缓冲。服务端还要把这个域名加进 `ALLOWED_HOSTS`，否则 Host 校验会返回 403。
+3. **把请求送回局域网里的服务**：服务在本机/局域网时，可以用 frp 的 `type = http` + `custom_domains` 代理把请求映射到公网服务器的 `vhost_http_port`，再由公网 Nginx 反代 `127.0.0.1:<vhost_http_port>`。这样不用额外开放公网端口。
+
+当前部署示例（hk 上已有 frps 与 Nginx）：
+
+- 访问地址：`https://term.jiongka.dpdns.org`
+- 链路：浏览器 → hk Nginx 443（Let's Encrypt，`/var/www/certbot` webroot 自动续期）→ `127.0.0.1:18080`（frps HTTP vhost）→ 路由器 `phone` 上的 frpc（`type = http`、`custom_domains = term.jiongka.dpdns.org`）→ 本机 `192.168.15.188:7890`
+- DNS：Cloudflare 上 `term.jiongka.dpdns.org` A 记录指向 hk 的 `165.154.3.166`，仅 DNS（灰云，不要走 Cloudflare 代理，避免 WebSocket 长连接被缓冲/截断）
+- 服务常驻：`~/.config/systemd/user/wsl-web-terminal.service`；环境变量在 `~/.config/wsl-web-terminal.env`（权限 600），其中设置 `ACCESS_PASSWORD` 和 `ALLOWED_HOSTS=term.jiongka.dpdns.org`
+- hk Nginx 对 `/ws/bridge` 返回 404；服务端也会拒绝 `ALLOWED_HOSTS` 里的域名访问 `/ws/bridge`，所以公网客户端不能冒充 Bridge
+- hk 上用 nft 规则禁止非回环地址访问 frps 的 `18080`（该规则重启后不自动保留），只允许本机 Nginx 回源
+
+手动启动示例：
+
+```bash
+ACCESS_PASSWORD='<强密码>' ALLOWED_HOSTS=term.jiongka.dpdns.org npm start
+```
+
+远程访问时页面里的 WebSocket 会自动使用 `wss://`。
 
 ### 更新 Bridge
 
@@ -262,7 +287,8 @@ Bridge 的代码被复制进了 Tabby 的插件目录，所以**改了 `bridge/`
 |---|---|---|
 | `PORT` | `7890` | 服务端口 |
 | `HOST` | `0.0.0.0` | 监听地址。手机或局域网访问需要保持 `0.0.0.0`，仅本机用可设为 `127.0.0.1` |
-| `ALLOWED_HOSTS` | 空 | 额外允许的主机名，逗号分隔。默认只接受 IP 地址、`localhost` 和本机主机名 |
+| `ALLOWED_HOSTS` | 空 | 额外允许的主机名，逗号分隔。默认只接受 IP 地址、`localhost` 和本机主机名。列在这里的域名同时不能访问 `/ws/bridge` |
+| `ACCESS_PASSWORD` | 空 | 设置后启用访问密码（网页登录 + HttpOnly 会话 Cookie，`/api/*` 和 `/ws/terminal` 都要求登录）。局域网使用可留空，公网访问必须设置 |
 
 例：`PORT=8080 ALLOWED_HOSTS=mypc.local npm start`（PowerShell 里先 `$env:PORT=8080`）。
 
@@ -313,10 +339,13 @@ Bridge 会让 Tabby 按自己的窗口重新适配。没恢复时，在 Tabby �
 
 ## 安全
 
-**服务没有认证**（这是有意的设计），且默认监听所有网卡：能访问到端口的人就能操作你 Tabby 里的所有终端（包括 SSH 会话）。请只在可信的网络里使用，不要暴露到公网；需要远程访问时放在 VPN 或带认证的反向代理后面。
+**默认没有认证**（保持局域网内即开即用的设计），且默认监听所有网卡：能访问到端口的人就能操作你 Tabby 里的所有终端（包括 SSH 会话）。只在可信网络里使用可以留空密码；给局域网外使用时必须设置 `ACCESS_PASSWORD`，并只通过 HTTPS 反向代理访问，不要直接暴露服务端口。
 
-已有的防护：
+设置 `ACCESS_PASSWORD` 后的防护：
 
+- 网页先登录；登录成功写入 `HttpOnly`、`SameSite=Lax` 的会话 Cookie（解析到 `X-Forwarded-Proto: https` 时自动带 `Secure`）；退出登录立即在服务端撤销会话；服务重启后旧会话全部失效。
+- 未登录访问受保护的 `/api/*` 或 `/ws/terminal` 返回 401；登录失败按客户端 IP 限流，连续失败会暂时锁定并返回 429。
+- `/ws/bridge` 只给本机/局域网里的 Tabby Bridge 使用：`ALLOWED_HOSTS` 里的域名不能访问它，公网反向代理也应显式拒绝 `/ws/bridge`。
 - WebSocket 和 `/api` 请求只接受同源（`Origin` 与 `Host` 一致），其他网站无法借你的浏览器控制终端，也无法冒充 Bridge。
 - 校验 `Host` 头，防 DNS rebinding。
 - 心跳检测，清理死连接；非法消息一律忽略，不会让服务崩溃。
@@ -327,12 +356,18 @@ Bridge 会让 Tabby 按自己的窗口重新适配。没恢复时，在 Tabby �
 
 | 路径 | 方法 | 说明 |
 |---|---|---|
+| `/api/health` | `GET` | `{ success, ok, authRequired }`，健康检查，无需登录 |
+| `/api/auth/status` | `GET` | `{ success, authRequired, authenticated }`，无需登录 |
+| `/api/login` | `POST` | Body: `{ password }`。验证通过写入会话 Cookie；密码错误 `401`；失败过多 `429` |
+| `/api/logout` | `POST` | 清除 Cookie 并在服务端撤销当前会话 |
 | `/api/sessions` | `GET` | `{ success, bridges, sessions: [{ id, title, cols, rows, windowNo, origin, environment }], focusedId }`（`focusedId` 是最近活跃的 Tabby 窗口里当前有焦点的会话，没有则为 `null`；`origin` 是 Bridge 所在系统，`environment` 是终端实际所在系统） |
 | `/api/sessions` | `POST` | Body: `{ environment?: "Windows" \| "WSL", cwd?: string }`。在最近活跃的 Tabby 窗口新建标签页，返回 `201 { session }`（没有 Bridge 时 `503`）。`cwd` 用所选环境的路径形式（Windows 路径或 Linux 路径），不传就用 profile 默认目录 |
 | `/api/directories` | `GET` | Query: `path`。列目录，给网页的目录选择器用，返回 `{ success, listing: { path, parent, name, directories, files } }`。由 Bridge 读取，WSL 目录经 `\\wsl$\Ubuntu\...` 读取 |
 | `/api/directories/exists` | `GET` | Query: `path`。判断目录是否还在，返回 `{ success, exists }`。网页用它剔除已删除的最近目录 |
 | `/api/sessions/:id/rename` | `POST` | Body: `{ name }` |
 | `/api/sessions/:id` | `DELETE` | 关闭 Tabby 里对应的窗格 |
+
+设置了 `ACCESS_PASSWORD` 时，除 `/api/health`、`/api/auth/status`、`/api/login`、`/api/logout` 以外的接口未登录都会返回 `401`。
 
 ### 浏览器 WebSocket：`/ws/terminal?session=<id>`
 
@@ -352,7 +387,8 @@ Bridge → 服务：`hello`、`sessions`（完整列表，含每个会话的 `fo
 
 ```
 src/session-hub.js        会话中心：Bridge/会话/浏览器连接的核心逻辑，不直接碰 socket，便于测试
-src/server.js             Express 路由 + 两个 WebSocket 服务 + 来源/Host 校验 + 心跳
+src/server.js             Express 路由 + 两个 WebSocket 服务 + 来源/Host 校验 + 心跳 + 登录/会话
+src/auth.js               可选的访问密码、会话 Cookie、登录限流
 bridge/src/bridge-core.js Bridge 的全部逻辑，不依赖 Tabby 的类，用假对象测试
 bridge/src/index.js       Tabby 插件的薄封装（TerminalDecorator、配置项）
 bridge/src/paths.js       Windows 路径 ↔ WSL 路径（Linux 与 \\wsl$\... UNC）互转
@@ -375,7 +411,7 @@ npm test        # 全部测试，不需要 Tabby、不需要网络
 node --test --test-name-pattern="<关键字>" test/session-hub.test.js   # 只跑某个测试
 ```
 
-测试覆盖：会话中心逻辑、服务端（真实 HTTP/WebSocket，含来源校验和心跳）、Bridge 逻辑（用假的终端和 WebSocket）、前端逻辑（在 vm 里用假 DOM 运行 `public/app.js`）、安装脚本（插件装到哪、路径不对时报错）。
+测试覆盖：会话中心逻辑、服务端（真实 HTTP/WebSocket，含来源校验、心跳、密码登录/登出/限流和会话过期）、Bridge 逻辑（用假的终端和 WebSocket）、前端逻辑（在 vm 里用假 DOM 运行 `public/app.js`，含登录框与退出登录）、安装脚本（插件装到哪、路径不对时报错）。
 
 开发时的几个坑：
 

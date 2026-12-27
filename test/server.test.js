@@ -3,10 +3,11 @@ import http from 'node:http';
 import test from 'node:test';
 import WebSocket from 'ws';
 import { createServer, createHostCheck, reachableBridgeUrls } from '../src/server.js';
+import { createAuth } from '../src/auth.js';
 import { SessionHub } from '../src/session-hub.js';
 
-async function start(t, { heartbeatMs } = {}) {
-  const { server, hub } = createServer({ heartbeatMs, hub: new SessionHub({ commandTimeoutMs: 500, newSessionTimeoutMs: 500, snapshotTimeoutMs: 500 }) });
+async function start(t, { heartbeatMs, allowedHosts, auth = createAuth({ password: '' }) } = {}) {
+  const { server, hub } = createServer({ heartbeatMs, allowedHosts, auth, hub: new SessionHub({ commandTimeoutMs: 500, newSessionTimeoutMs: 500, snapshotTimeoutMs: 500 }) });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   const sockets = new Set();
@@ -26,7 +27,7 @@ async function start(t, { heartbeatMs } = {}) {
       res.on('end', () => {
         let json = null;
         try { json = JSON.parse(data); } catch {}
-        resolve({ status: res.statusCode, json, text: data });
+        resolve({ status: res.statusCode, headers: res.headers, json, text: data });
       });
     });
     req.on('error', reject);
@@ -233,4 +234,72 @@ test('MIRROR-B06 the addresses offered to the other side are the non-loopback IP
   });
   assert.deepEqual(urls, ['ws://192.168.15.188:7890', 'ws://192.168.77.1:7890']);
   assert.deepEqual(reachableBridgeUrls(7890, { lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }] }), []);
+});
+
+test('with a password set, the API and terminal socket need a session cookie, and logout revokes it', async (t) => {
+  const s = await start(t, { auth: createAuth({ password: 's3cret' }) });
+  const bridge = await connectBridge(s);
+
+  assert.equal((await s.request('/api/health')).json.authRequired, true);
+  assert.equal((await s.request('/api/auth/status')).json.authenticated, false);
+  assert.equal((await s.request('/api/sessions')).status, 401);
+  await assert.rejects(s.connect('/ws/terminal?session=b.1'), (err) => err.status === 401);
+
+  const wrong = await s.request('/api/login', { method: 'POST', body: { password: 'nope' } });
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.json.success, false);
+
+  const login = await s.request('/api/login', {
+    method: 'POST',
+    body: { password: 's3cret' },
+    headers: { 'X-Forwarded-Proto': 'https' }
+  });
+  assert.equal(login.status, 200);
+  const setCookie = login.headers['set-cookie'][0];
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /Secure/);
+  const cookie = setCookie.split(';')[0];
+
+  assert.equal((await s.request('/api/auth/status', { headers: { Cookie: cookie } })).json.authenticated, true);
+  assert.equal((await s.request('/api/sessions', { headers: { Cookie: cookie } })).status, 200);
+  const browser = await s.connect('/ws/terminal?session=b.1', { Cookie: cookie });
+  assert.equal(browser.readyState, WebSocket.OPEN);
+  assert.equal(bridge.readyState, WebSocket.OPEN);
+
+  const logout = await s.request('/api/logout', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers['set-cookie'][0], /Max-Age=0/);
+  assert.equal((await s.request('/api/sessions', { headers: { Cookie: cookie } })).status, 401);
+  await assert.rejects(s.connect('/ws/terminal?session=b.1', { Cookie: cookie }), (err) => err.status === 401);
+});
+
+test('login attempts are rate limited per client and recover after the lockout', async (t) => {
+  let now = 100000;
+  const auth = createAuth({ password: 's3cret', now: () => now });
+  const s = await start(t, { auth });
+  const headers = { 'X-Forwarded-For': '203.0.113.9' };
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await s.request('/api/login', { method: 'POST', body: { password: 'nope' }, headers })).status, 401);
+  }
+  assert.equal((await s.request('/api/login', { method: 'POST', body: { password: 's3cret' }, headers })).status, 429);
+  assert.equal((await s.request('/api/login', { method: 'POST', body: { password: 's3cret' }, headers: { 'X-Forwarded-For': '203.0.113.10' } })).status, 200);
+  now += 61000;
+  assert.equal((await s.request('/api/login', { method: 'POST', body: { password: 's3cret' }, headers })).status, 200);
+});
+
+test('sessions expire and an external host cannot reach the Bridge endpoint', async (t) => {
+  let now = 1000;
+  const auth = createAuth({ password: 's3cret', sessionMaxAgeMs: 5000, now: () => now });
+  const login = auth.attemptLogin({ headers: {}, socket: { remoteAddress: '192.0.2.1' } }, 's3cret');
+  const cookie = auth.sessionCookie(login.token, { headers: {} }).split(';')[0];
+  assert.equal(auth.isAuthenticated({ headers: { cookie } }), true);
+  now += 5001;
+  assert.equal(auth.isAuthenticated({ headers: { cookie } }), false);
+
+  const s = await start(t, { allowedHosts: 'term.example.test' });
+  assert.equal((await s.request('/api/sessions', { headers: { Host: 'term.example.test' } })).status, 200);
+  await assert.rejects(s.connect('/ws/bridge', { Host: 'term.example.test' }), (err) => err.status === 403);
+  const bridge = await s.connect('/ws/bridge');
+  assert.equal(bridge.readyState, WebSocket.OPEN);
 });
